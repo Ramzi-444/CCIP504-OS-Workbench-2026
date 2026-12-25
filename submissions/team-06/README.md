@@ -1,81 +1,125 @@
 # OS Workbench
 
-A concurrent job processing platform for CCIP504. Jobs wait in a bounded queue, a scheduler
-dispatches them to real worker threads, and a live dashboard shows every step from real engine events.
+OS Workbench is a concurrent job processing platform with a live dashboard. It accepts more work than it can
+run at once, keeps the extra jobs in a bounded queue, and runs them on real worker threads. The dashboard shows
+every step from real engine events: which jobs wait, which worker runs each job, and how each job ends.
 
-Built and tested with Python 3.15 on an M1 Mac. Works offline after installation.
+It was built for CCIP504, Operating Systems and System Programming. All 25 published tests (T01-T25) pass.
 
-## How to run
+## Architecture
 
-You need Python 3 (tested with 3.15). Open a terminal in this folder, the one that contains `wb.py`.
+```mermaid
+flowchart TB
+    UI["Browser dashboard<br/>Live, Tests, Results"]
+    WEB["Flask server<br/>HTTP API and live event stream"]
+    TC["Test Center<br/>T01-T25 and E26"]
 
-1. Install, only the first time:
+    subgraph ENGINE["Engine"]
+        Q["Bounded queue<br/>waiting jobs only"]
+        S["Scheduler<br/>FCFS or priority"]
+        W["Worker threads<br/>one job each, sleep when idle"]
+        R["Shared data<br/>counter, result file, resources A and B"]
+        E["Event bus<br/>numbered record of every step"]
+    end
 
-       python3 -m venv .venv
-       .venv/bin/pip install -r requirements.txt
+    CH["Child process<br/>helper.py"]
 
-2. Start the project and leave this terminal open:
+    UI -->|jobs and settings| WEB
+    WEB -->|live events| UI
+    WEB --> TC
+    WEB -->|submit| Q
+    TC -->|test jobs| Q
+    Q --> S
+    S --> W
+    W -->|locks| R
+    W <-->|JSON over pipes| CH
+    Q --> E
+    W --> E
+    E --> WEB
+```
 
-       .venv/bin/python wb.py start
+The engine does not depend on the web part. The dashboard only sends requests and displays the events it receives.
 
-3. Open http://127.0.0.1:5050 in a browser.
+## How it works
 
-4. Run all 25 tests, either with **Run all** on the Tests page or in a second terminal:
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> Queued: accepted
+    [*] --> Rejected: invalid, too big or queue full
+    Queued --> Running: a worker is free
+    Running --> Completed: result saved
+    Running --> Failed: error saved
+    Completed --> [*]
+    Failed --> [*]
+```
 
-       .venv/bin/python wb.py test
+1. **Submit.** The engine checks each job. A valid job gets a unique ID and enters the queue. A bad job, an impossible request or a full queue is rejected with a reason.
+2. **Schedule.** The scheduler picks the next job by first come, first served, or by priority. A lower number runs first, and equal priorities keep their arrival order.
+3. **Run.** A free worker thread takes the job. Idle workers sleep in `Condition.wait()` and wake up when work arrives, so there is no polling loop.
+4. **Finish.** The job ends as Completed or Failed. A failed job releases its resources, and the other jobs continue.
+5. **Stop.** A graceful stop refuses new jobs, finishes the accepted ones, joins the workers and closes the files.
 
-5. Stop the project:
+### Job types
 
-       .venv/bin/python wb.py stop
-
-## All commands
-
-| Action | Command |
+| Job | What it does |
 |---|---|
-| Start | `.venv/bin/python wb.py start` |
-| Run all 25 tests | `.venv/bin/python wb.py test` (the project must be running) |
-| Run some tests | `.venv/bin/python wb.py test T05 T06` |
-| Run the E26 experiments | `.venv/bin/python wb.py test E26-1 E26-2` |
-| Reset the engine | `.venv/bin/python wb.py reset` (test results are kept) |
-| Stop | `.venv/bin/python wb.py stop`, or Ctrl+C in the terminal where it runs |
+| Timed wait | Waits for a chosen time |
+| CPU | Adds to a shared counter, with a lock around each addition |
+| File | Appends one line to a shared file, or writes, syncs and reads back a file |
+| Child process | Sends numbers to a separate process and receives the sum, or an exit code if it fails |
 
-Stopping finishes accepted jobs, joins the workers and closes files. In the dashboard, **Stop** stops only
-the worker pool: the page stays open to show the final log, and **Start** starts a new pool.
+## The dashboard
 
-Developer checks:
-
-    .venv/bin/python -m pytest -q                 # engine, web and T01-T25
-    .venv/bin/python tests/stress.py 10 5         # T01-T20 ten times, in 5 processes
-
-## Where things are
-
-| Path | Content |
+| Page | What it shows |
 |---|---|
-| `workbench/engine/` | Queue, scheduler, workers, locks, budgets, child process helper. No Flask code |
-| `workbench/testcenter/cases.py` | T01-T25 |
-| `workbench/testcenter/experiments.py` | Intentionally faulty code for T19 and T20 only |
-| `workbench/testcenter/e26.py` | E26 individual experiments, based on T20 and T22 |
-| `workbench/web/` | HTTP API, Server-Sent Events and the dashboard |
-| `evidence/` | Final test export (CSV and JSON) and the trace files it refers to |
-| `data/` | Created when the app runs: latest result per test, and one trace file per test run |
+| **Live** | A job map from the waiting line to the workers, a timeline for each worker, resource usage and the event log. Jobs, scheduling policy, worker count and queue size are controlled here |
+| **Tests** | All published tests with their input, expected result, observed result and trace. Tests run one by one or all together, and export as CSV or JSON |
+| **Results** | Measured results from the test runs, including the benchmark comparison |
 
-## Results and report
+## Operating system ideas in the project
 
-- **Test results:** `evidence/os-workbench-results.csv` and `evidence/os-workbench-results.json`. They include the nine raw T17 benchmark runs.
-- **Traces:** `evidence/traces/`. Each result names its trace file.
-- **Technical report and individual E26 notes:** in the team's private ZIP, as the course rules require. They are not in this public folder.
+- **Race condition:** without a lock, two threads lose counter updates (T19). With the lock, the result is always correct.
+- **Deadlock:** two jobs that lock A and B in opposite orders block each other (T20). Normal jobs always lock in one order: `A -> B -> result_file -> counter -> engine lock -> event bus lock`.
+- **Budgets:** a job that needs more units or memory than are free waits at the head of the queue. Later jobs do not overtake it.
+- **Process communication:** the parent and child process exchange JSON over stdin and stdout pipes.
 
-## Design in short
+## Benchmark
 
-- **Queue:** holds waiting jobs only. FCFS, or non-preemptive priority where a lower number runs first and ties keep arrival order.
-- **Idle workers** block in `Condition.wait()`. There is no polling loop.
-- **Lock order:** `A -> B -> result_file -> counter -> engine lock -> event bus lock`.
-- **Budgets:** the job at the head of the queue waits until its units and MiB are free. Later jobs do not overtake it.
-- **IPC:** JSON over stdin and stdout pipes to `helper.py`, a separate process.
-- **Clock:** every measurement uses the engine's monotonic clock, never the browser or an animation.
+Twelve jobs of 250 ms each, first come, first served. Each value is the median of three runs (T17).
+
+| Workers | Elapsed (s) | Throughput (jobs/s) | Mean queue wait (ms) |
+|---|---|---|---|
+| 1 | 3.044 | 3.94 | 1392 |
+| 2 | 1.523 | 7.88 | 634 |
+| 4 | 0.762 | 15.76 | 254 |
+
+Four workers are about four times faster here because the waits overlap.
 
 ## Known limits
 
-- Python runs one thread of bytecode at a time, so more workers speed up waiting and file jobs, not counter jobs.
+- More workers speed up waiting and file jobs, not CPU jobs: those share one lock, and Python runs one thread of bytecode at a time.
 - Unit and memory budgets are logical limits. They do not allocate memory.
-- Queued jobs and the event log are kept in memory. Restarting the server clears them, but test results stay on disk.
+- Queued jobs and the event log are kept in memory, so restarting the server clears them. Test results stay on disk.
+
+## Project structure
+
+| Path | Content |
+|---|---|
+| `workbench/engine/` | Queue, scheduler, workers, locks, budgets and the child process helper |
+| `workbench/testcenter/` | T01-T25, E26, and the isolated faulty code for T19 and T20 |
+| `workbench/web/` | HTTP API, live events and the dashboard |
+| `tests/` | Automated checks for the engine and the web API |
+| `evidence/` | Exported test results (CSV and JSON) and their trace files |
+
+**Built with:** Python 3.15, Flask, psutil, plain JavaScript, GSAP and Chart.js. After installation it works offline.
+
+## Run
+
+| Action | Command |
+|---|---|
+| Install | `python3 -m venv .venv && .venv/bin/pip install -r requirements.txt` |
+| Start | `.venv/bin/python wb.py start`, then open http://127.0.0.1:5050 |
+| Test | `.venv/bin/python wb.py test` (while the server runs) |
+| Reset | `.venv/bin/python wb.py reset` |
+| Stop | `.venv/bin/python wb.py stop` |
